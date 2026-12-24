@@ -39,7 +39,7 @@ async def caller_allowed(request: web.Request) -> bool:
 @web.middleware
 async def guard(request: web.Request, handler):  # noqa: ANN001
     """Everything that changes a device, the router or the settings needs a PIN session or a gateway token."""
- if request.method in SAFE_METHODS and request.path != "/api/raw":
+    if request.method in SAFE_METHODS and request.path != "/api/raw":
         return await handler(request)
     bridge: BridgeApp = request.app["bridge"]
     path = request.path
@@ -495,10 +495,25 @@ async function refresh() {
     const tb = document.querySelector('#devices tbody'); tb.innerHTML = '';
     for (const d of s.endpoints) {
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td>${d.name}<br><span class="muted">${d.model || ''}</span></td><td>${d.category}</td>` +
-        `<td><code>${d.serial || '— not synced —'}</code></td>` +
-        `<td class="${d.online ? 'ok' : 'bad'}">${d.online ? 'online' : 'offline'}</td>` +
-        `<td><code>${JSON.stringify(d.state)}</code></td>`;
+            const addCell = (value, className = '') => {
+        const td = document.createElement('td');
+        td.textContent = String(value ?? '');
+        if (className) td.className = className;
+        tr.appendChild(td);
+        return td;
+      };
+
+      const nameCell = addCell(d.name);
+      const model = document.createElement('span');
+      model.className = 'muted';
+      model.textContent = d.model || '';
+      nameCell.appendChild(document.createElement('br'));
+      nameCell.appendChild(model);
+
+      addCell(d.category);
+      addCell(d.serial || '— not synced —');
+      addCell(d.online ? 'online' : 'offline', d.online ? 'ok' : 'bad');
+      addCell(JSON.stringify(d.state));
       tb.appendChild(tr);
     }
   } catch (e) { document.getElementById('gateway').textContent = 'Bridge not reachable: ' + e; }
