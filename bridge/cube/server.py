@@ -39,7 +39,7 @@ async def caller_allowed(request: web.Request) -> bool:
 @web.middleware
 async def guard(request: web.Request, handler):  # noqa: ANN001
     """Everything that changes a device, the router or the settings needs a PIN session or a gateway token."""
-    if request.method in SAFE_METHODS:
+ if request.method in SAFE_METHODS and request.path != "/api/raw":
         return await handler(request)
     bridge: BridgeApp = request.app["bridge"]
     path = request.path
