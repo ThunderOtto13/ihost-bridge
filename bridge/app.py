@@ -361,9 +361,9 @@ class BridgeApp:
         self._webhook_sources = self._gateway_addresses()
         if not self._webhook_sources:
             if not self._webhook_warned:
-                log.warning("Gateway address unknown: accepting directives from any address until it is known")
+                log.warning("Gateway address unknown: refusing directives until it is known")
                 self._webhook_warned = True
-            return True
+            return False
         if ip not in self._webhook_sources:
             log.warning("Refused a directive from %s: not the gateway (%s); set cube.webhook_any_source if this is wrong", ip, ", ".join(sorted(self._webhook_sources)))
             return False
