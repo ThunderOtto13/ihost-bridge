@@ -525,14 +525,28 @@ class BridgeApp:
         path.parent.mkdir(parents=True, exist_ok=True)
         import os
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        if hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NOFOLLOW
+        import tempfile
 
-        fd = os.open(path, flags, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            os.fchmod(f.fileno(), 0o600)
-            json.dump({"devices": entries}, f, indent=2)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=path.parent,
+                prefix=".midea-keys-",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temp_path = Path(f.name)
+                os.fchmod(f.fileno(), 0o600)
+                json.dump({"devices": entries}, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+
+            os.replace(temp_path, path)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
         self.cfg.midea.keys_file = path
         log.info("Saved Midea keys for %d device(s) to %s", len(entries), path)
         return len(entries)
