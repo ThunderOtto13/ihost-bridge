@@ -220,7 +220,6 @@ class BridgeApp:
             return
         self._last_recovery = now
         from bridge.midea.common import discover_devices
-
         loop = asyncio.get_running_loop()
         infos = await loop.run_in_executor(None, discover_devices)
         current = {int(dev.device_id): getattr(dev, "ip_address", None) or getattr(dev, "_ip_address", None) for dev in self._devices}
@@ -325,7 +324,6 @@ class BridgeApp:
     def _heat_zone(self) -> Any:
         """The heat pump's space-heating zone (zone 1) endpoint, or None without a heat pump."""
         from bridge.midea.heatpump import HeatPumpZoneEndpoint
-
         if self.registry is None:
             return None
         return next((ep for ep in self.registry.endpoints.values() if isinstance(ep, HeatPumpZoneEndpoint) and ep.zone == 0), None)
@@ -525,11 +523,16 @@ class BridgeApp:
                 raise ValueError("every entry needs device_id, token and key")
         path = self.cfg.midea.keys_file or (self.cfg.data_dir / "midea-devices.json")
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"devices": entries}, indent=2))
-        try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+        import os
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump({"devices": entries}, f, indent=2)
         self.cfg.midea.keys_file = path
         log.info("Saved Midea keys for %d device(s) to %s", len(entries), path)
         return len(entries)
