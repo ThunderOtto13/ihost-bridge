@@ -77,11 +77,15 @@ class SetupAuth:
         if len(pin) < PIN_MIN_LENGTH:
             raise ValueError(f"the PIN needs at least {PIN_MIN_LENGTH} characters")
         salt = secrets.token_bytes(16)
-        self.file.write_text(json.dumps({"salt": salt.hex(), "hash": self._hash(pin, salt)}))
-        try:
-            self.file.chmod(0o600)
-        except OSError:
-            pass
+        import os
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+
+        fd = os.open(self.file, flags, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"salt": salt.hex(), "hash": self._hash(pin, salt)}, f)
         log.info("Setup PIN chosen")
         return self._new_session()
 
