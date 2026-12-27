@@ -55,13 +55,31 @@ class CubeClient:
         self.token_valid = bool(self.token)
         if self.token:
             log.info("Loaded CUBE access token from %s", self._token_file)
-
+            
     def _save_token(self) -> None:
-        self._token_file.write_text(json.dumps({"token": self.token}))
+        import os
+        import tempfile
+
+        temp_path = None
         try:
-            self._token_file.chmod(0o600)
-        except OSError:
-            pass
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self._token_file.parent,
+                prefix=".cube-token-",
+                suffix=".tmp",
+                delete=False,
+            ) as f:
+                temp_path = Path(f.name)
+                os.fchmod(f.fileno(), 0o600)
+                json.dump({"token": self.token}, f)
+                f.flush()
+                os.fsync(f.fileno())
+
+            os.replace(temp_path, self._token_file)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
     async def try_get_token(self) -> bool:
         """One attempt at the access-token endpoint.
