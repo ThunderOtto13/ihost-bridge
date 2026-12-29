@@ -31,7 +31,9 @@ class BridgeApp:
         self.client: CubeClient | None = None
         self.registry: Registry | None = None
         self.message = "starting"
-        self._token_task: asyncio.Task | None = None
+        self._approval_task: asyncio.Task | None = None
+        self._approval_kind: str | None = None
+        self._approval_key: str | None = None
         self._devices: list[Any] = []
         self._loop: asyncio.AbstractEventLoop | None = None
         self._late_sync_running = False
@@ -481,34 +483,90 @@ class BridgeApp:
             host = host or _local_ip_towards(cfg.host if cfg.host not in LOCAL_GATEWAY_NAMES else "8.8.8.8")
         return f"http://{host}:{cfg.port}"
 
+    def _approval_busy(self) -> bool:
+        return self._approval_task is not None and not self._approval_task.done()
+
     def request_token(self) -> bool:
-        """Start polling the gateway for a token; returns False if already polling."""
-        if self._token_task and not self._token_task.done():
+        """Start a standalone token approval; never shares another approval."""
+        if self._approval_busy():
             return False
-        self._token_task = asyncio.ensure_future(self._token_flow())
+        self._approval_kind = "token"
+        self._approval_task = asyncio.create_task(self._approval_flow("token"))
+        return True
+
+    def request_pin_setup(self) -> str | None:
+        """Start a setup-specific iHost approval and return its private request ID."""
+        if self._approval_busy():
+            return None
+        request_id = self.auth.new_setup_request()
+        request_key = self.auth._setup_key(request_id)
+        self._approval_kind = "setup"
+        self._approval_key = request_key
+        self._approval_task = asyncio.create_task(self._approval_flow("setup", request_key))
+        return request_id
+
+    def cancel_pin_setup(self, request_id: str) -> bool:
+        """Cancel only the setup approval associated with this request identifier."""
+        request_key = self.auth._setup_key(request_id)
+        if self._approval_kind != "setup" or self._approval_key != request_key:
+            self.auth.fail_setup_request(request_key)
+            return False
+        self.auth.fail_setup_request(request_key)
+        if self._approval_task is not None:
+            self._approval_task.cancel()
         return True
 
     def request_pin_reset(self) -> bool:
-        """Clear the setup PIN once someone presses Allow on the iHost (proof they can sign in to it)."""
+        """Start a reset-specific approval, never borrowing another approval."""
+        if self._approval_busy() or not self.auth.pin_set:
+            return False
         self._pin_reset_pending = True
-        started = self.request_token()
-        if not started:
-            log.info("Setup PIN reset will happen with the token request already waiting for Allow")
+        self._approval_kind = "reset"
+        self._approval_task = asyncio.create_task(self._approval_flow("reset"))
         return True
 
-    async def _token_flow(self) -> None:
+    async def _approval_flow(self, kind: str, request_key: str | None = None) -> None:
         assert self.client
         self.message = "Waiting for you to press Allow on the iHost (5 minutes)"
-        log.info(self.message)
-        if await self.client.wait_for_token():
-            if self._pin_reset_pending:
+        log.info("Waiting for iHost approval for %s", kind)
+        try:
+            approved = await self.client.wait_for_token()
+            if not approved:
+                if kind == "setup" and request_key is not None:
+                    self.auth.fail_setup_request(request_key)
+                if kind == "reset":
+                    self._pin_reset_pending = False
+                self.message = "Timed out waiting for iHost approval; request cancelled"
+                log.warning("iHost approval timed out for %s", kind)
+                return
+            if kind == "setup":
+                if request_key is None or not self.auth.approve_setup_request(request_key):
+                    self.message = "Setup approval expired; request a new PIN setup"
+                    return
+                self.message = "iHost approved PIN setup; return to the setup page"
+            elif kind == "reset":
                 self._pin_reset_pending = False
                 self.auth.clear()
+                self.message = "Setup PIN reset after iHost approval"
             await self.sync()
-        else:
-            self._pin_reset_pending = False
-            self.message = "Timed out waiting for the token; press Get Token again"
-            log.warning(self.message)
+        except asyncio.CancelledError:
+            if kind == "setup" and request_key is not None:
+                self.auth.fail_setup_request(request_key)
+            if kind == "reset":
+                self._pin_reset_pending = False
+            raise
+        except Exception:
+            if kind == "setup" and request_key is not None:
+                self.auth.fail_setup_request(request_key)
+            if kind == "reset":
+                self._pin_reset_pending = False
+            self.message = "iHost approval failed; start a new request"
+            log.warning("iHost approval failed for %s", kind)
+        finally:
+            if self._approval_task is asyncio.current_task():
+                self._approval_task = None
+                self._approval_kind = None
+                self._approval_key = None
 
     # ----- setup from the web UI (the add-on has no other way to receive files) -----
 
@@ -606,7 +664,8 @@ class BridgeApp:
                 "service_address": self.registry.service_address,
                 "token_valid": self.client.token_valid,
                 "has_token": bool(self.client.token),
-                "waiting_for_token": bool(self._token_task and not self._token_task.done()),
+                "waiting_for_token": self._approval_kind == "token" and self._approval_busy(),
+                "waiting_for_auth_approval": self._approval_busy(),
                 "last_error": self.client.last_error or self.registry.last_sync_error,
                 "synced": self.registry.synced,
             },
