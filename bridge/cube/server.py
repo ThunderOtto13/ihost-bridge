@@ -20,9 +20,16 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-# Changes that need no credentials: asking the gateway for a token (someone still has to press Allow on
-# the iHost), and the PIN routes themselves. The network routes check the caller's gateway token themselves.
-OPEN_WRITES = {"/api/token", "/api/auth/setup", "/api/auth/unlock", "/api/auth/reset"}
+# These routes initiate or complete workflows that require their own iHost approval.
+OPEN_WRITES = {
+    "/api/token",
+    "/api/auth/setup",
+    "/api/auth/setup/request",
+    "/api/auth/setup/grant",
+    "/api/auth/setup/cancel",
+    "/api/auth/unlock",
+    "/api/auth/reset",
+}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
@@ -70,6 +77,9 @@ def make_app(bridge: BridgeApp) -> web.Application:
             web.get("/api/status", api_status),
             web.post("/api/token", api_token),
             web.get("/api/auth", api_auth),
+            web.post("/api/auth/setup/request", api_auth_setup_request),
+            web.post("/api/auth/setup/grant", api_auth_setup_grant),
+            web.post("/api/auth/setup/cancel", api_auth_setup_cancel),
             web.post("/api/auth/setup", api_auth_setup),
             web.post("/api/auth/unlock", api_auth_unlock),
             web.post("/api/auth/reset", api_auth_reset),
@@ -215,15 +225,73 @@ async def _pin_from(request: web.Request) -> str:
 
 
 async def api_auth_setup(request: web.Request) -> web.Response:
-    """Choose the setup PIN; only while none is set."""
+    """Choose the first PIN with the request's approved one-time grant."""
     bridge: BridgeApp = request.app["bridge"]
     try:
-        session = bridge.auth.set_first_pin(await _pin_from(request))
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("expected request_id, grant, and pin")
+        session = bridge.auth.set_first_pin(
+            str(body.get("pin") or ""),
+            str(body.get("request_id") or ""),
+            str(body.get("grant") or ""),
+        )
     except PermissionError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=409)
     except ValueError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    except OSError:
+        log.exception("Could not save the setup PIN")
+        return web.json_response(
+            {"ok": False, "error": "could not save the setup PIN; request approval again"},
+            status=500,
+        )
     return web.json_response({"ok": True, "session": session})
+
+
+async def api_auth_setup_request(request: web.Request) -> web.Response:
+    """Begin a dedicated PIN setup approval on the iHost."""
+    bridge: BridgeApp = request.app["bridge"]
+    try:
+        request_id = bridge.request_pin_setup()
+    except PermissionError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=409)
+    if request_id is None:
+        return web.json_response(
+            {"ok": False, "error": "another iHost approval is already in progress"},
+            status=409,
+        )
+    return web.json_response({"ok": True, "request_id": request_id})
+
+
+async def api_auth_setup_grant(request: web.Request) -> web.Response:
+    """Poll for approval and return a grant only to a holder of the request ID."""
+    bridge: BridgeApp = request.app["bridge"]
+    try:
+        body = await request.json()
+        request_id = str(body.get("request_id") or "") if isinstance(body, dict) else ""
+        grant = bridge.auth.claim_setup_grant(request_id)
+    except (ValueError, TypeError):
+        return web.json_response({"ok": False, "error": "invalid setup request"}, status=400)
+    except PermissionError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=410)
+    if grant is None:
+        return web.json_response({"ok": True, "pending": True})
+    return web.json_response({"ok": True, "pending": False, "grant": grant})
+
+
+async def api_auth_setup_cancel(request: web.Request) -> web.Response:
+    """Cancel an in-flight setup request and invalidate its request identifier."""
+    bridge: BridgeApp = request.app["bridge"]
+    try:
+        body = await request.json()
+        request_id = str(body.get("request_id") or "") if isinstance(body, dict) else ""
+    except (ValueError, TypeError):
+        request_id = ""
+    if not request_id:
+        return web.json_response({"ok": False, "error": "invalid setup request"}, status=400)
+    bridge.cancel_pin_setup(request_id)
+    return web.json_response({"ok": True})
 
 
 async def api_auth_unlock(request: web.Request) -> web.Response:
@@ -242,7 +310,11 @@ async def api_auth_unlock(request: web.Request) -> web.Response:
 async def api_auth_reset(request: web.Request) -> web.Response:
     """Forgot the PIN: it is cleared once someone presses Allow on the iHost."""
     bridge: BridgeApp = request.app["bridge"]
-    bridge.request_pin_reset()
+    if not bridge.request_pin_reset():
+        return web.json_response(
+            {"ok": False, "error": "another iHost approval is in progress or no PIN is set"},
+            status=409,
+        )
     return web.json_response({"ok": True, "message": "Open the iHost web console and press Allow within 5 minutes; the PIN is then cleared."})
 
 
@@ -254,7 +326,12 @@ async def api_status(request: web.Request) -> web.Response:
 async def api_token(request: web.Request) -> web.Response:
     bridge: BridgeApp = request.app["bridge"]
     started = bridge.request_token()
-    return web.json_response({"waiting": True, "started": started})
+    if not started:
+        return web.json_response(
+            {"ok": False, "error": "another iHost approval is already in progress"},
+            status=409,
+        )
+    return web.json_response({"ok": True, "waiting": True})
 
 
 async def api_sync(request: web.Request) -> web.Response:
@@ -295,6 +372,9 @@ INDEX_HTML = """<!doctype html>
   <div class="row">
     <input id="lock-pin" type="password" inputmode="numeric" style="font:inherit;padding:.4rem;flex:1" placeholder="PIN (at least 6 characters)" autocomplete="off">
     <button class="primary" id="lock-btn" onclick="lockAction()">Unlock</button>
+    <button class="primary" id="setup-approve" onclick="requestPinSetup()">Request iHost approval</button>
+    <button class="primary" id="setup-register" onclick="registerPin()" hidden>Register PIN</button>
+    <button id="setup-cancel" onclick="cancelPinSetup()" hidden>Cancel request</button>
     <button id="lock-reset" onclick="resetPin()">Forgot PIN</button>
   </div>
   <div id="lock-msg" class="muted" style="margin-top:.5rem"></div>
@@ -373,6 +453,8 @@ INDEX_HTML = """<!doctype html>
 <script>
 // Changes need a session for the setup PIN; reading does not.
 let pinSet = true;
+let setupRequestId = null;
+let setupGrant = null;
 function session() { try { return localStorage.getItem('bridge-session') || ''; } catch (e) { return ''; } }
 async function bfetch(url, opts = {}) {
   const r = await fetch(url, {...opts, headers: {...(opts.headers || {}), 'X-Bridge-Session': session()}});
@@ -387,24 +469,91 @@ async function checkLock() {
   document.getElementById('lock-title').textContent = a.pin_set ? 'Locked' : 'Choose a setup PIN';
   document.getElementById('lock-state').textContent = a.pin_set ? 'enter the PIN to make changes' : 'no PIN yet';
   document.getElementById('lock-state').className = 'pill bad';
-  document.getElementById('lock-btn').textContent = a.pin_set ? 'Unlock' : 'Set PIN';
+  document.getElementById('lock-btn').hidden = !a.pin_set;
+  document.getElementById('setup-approve').hidden = a.pin_set || !!setupGrant || !!setupRequestId;
+  document.getElementById('setup-register').hidden = a.pin_set || !setupGrant;
+  document.getElementById('setup-cancel').hidden = a.pin_set || !setupRequestId || !!setupGrant;
   document.getElementById('lock-reset').hidden = !a.pin_set;
   document.getElementById('lock-hint').textContent = a.pin_set
     ? 'Changes (devices, keys, solar, router) need the setup PIN. Reading works without it.'
-    : 'Anyone on the home network can open this page, so changes are protected by a PIN. Choose one now (at least 6 characters); this browser stays unlocked.';
+    : 'Request approval, then press Allow in the iHost web console before registering a PIN of at least 6 characters.';
 }
 async function lockAction() {
   const pin = document.getElementById('lock-pin').value;
-  const r = await fetch(pinSet ? '/api/auth/unlock' : '/api/auth/setup', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({pin})});
+  const r = await fetch('/api/auth/unlock', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({pin})});
   const j = await r.json();
   document.getElementById('lock-pin').value = '';
   if (j.ok) { try { localStorage.setItem('bridge-session', j.session); } catch (e) {} document.getElementById('lock-msg').textContent = ''; }
   else document.getElementById('lock-msg').textContent = 'Error: ' + j.error;
   checkLock();
 }
+async function requestPinSetup() {
+  const msg = document.getElementById('lock-msg');
+  const r = await fetch('/api/auth/setup/request', {method: 'POST'});
+  const j = await r.json();
+  if (!r.ok) { msg.textContent = 'Error: ' + j.error; return; }
+  setupRequestId = j.request_id;
+  checkLock();
+  msg.textContent = 'Open the iHost web console and press Allow for the PIN setup request.';
+  const deadline = Date.now() + 305000;
+  while (Date.now() < deadline && setupRequestId) {
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    if (!setupRequestId) return;
+    const poll = await fetch('/api/auth/setup/grant', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({request_id: setupRequestId})
+    });
+    const result = await poll.json();
+    if (!poll.ok) {
+      msg.textContent = 'Error: ' + result.error;
+      setupRequestId = null;
+      checkLock();
+      return;
+    }
+    if (!result.pending) {
+      setupGrant = result.grant;
+      checkLock();
+      msg.textContent = 'Approved on the iHost. Enter your new PIN and register it.';
+      return;
+    }
+  }
+  if (setupRequestId) {
+    await cancelPinSetup();
+    msg.textContent = 'Approval timed out. Request approval again to continue.';
+  }
+}
+async function registerPin() {
+  const msg = document.getElementById('lock-msg');
+  const r = await fetch('/api/auth/setup', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({pin: document.getElementById('lock-pin').value, request_id: setupRequestId, grant: setupGrant})
+  });
+  const j = await r.json();
+  document.getElementById('lock-pin').value = '';
+  if (j.ok) {
+    try { localStorage.setItem('bridge-session', j.session); } catch (e) {}
+    setupRequestId = null; setupGrant = null;
+    msg.textContent = 'PIN registered and this browser is unlocked.';
+  } else {
+    msg.textContent = 'Error: ' + j.error;
+    if (r.status === 409) { setupRequestId = null; setupGrant = null; }
+  }
+  checkLock();
+}
+async function cancelPinSetup() {
+  if (setupRequestId) {
+    await fetch('/api/auth/setup/cancel', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({request_id: setupRequestId})
+    });
+  }
+  setupRequestId = null; setupGrant = null;
+  checkLock();
+}
 async function resetPin() {
-  const j = await (await fetch('/api/auth/reset', {method: 'POST'})).json();
-  document.getElementById('lock-msg').textContent = j.message;
+  const r = await fetch('/api/auth/reset', {method: 'POST'});
+  const j = await r.json();
+  document.getElementById('lock-msg').textContent = r.ok ? j.message : ('Error: ' + j.error);
 }
 checkLock();
 </script>
@@ -518,7 +667,12 @@ async function refresh() {
     }
   } catch (e) { document.getElementById('gateway').textContent = 'Bridge not reachable: ' + e; }
 }
-async function getToken() { await fetch('/api/token', {method: 'POST'}); refresh(); }
+async function getToken() {
+  const r = await fetch('/api/token', {method: 'POST'});
+  const j = await r.json();
+  if (!r.ok) document.getElementById('msg').textContent = 'Error: ' + j.error;
+  refresh();
+}
 async function sync() {
   const r = await (await bfetch('/api/sync', {method: 'POST'})).json();
   document.getElementById('msg').textContent = r.message || r.error; refresh();

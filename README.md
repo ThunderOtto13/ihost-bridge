@@ -111,12 +111,13 @@ Inside the add-on the gateway is reachable as `http://ihost`, which is the defau
 Reading (status, history, solar) stays open on the home network. Everything that
 changes a device, the router or the bridge's settings needs one of:
 
-- the **setup PIN**: the first time the web page is opened after updating, it
-  asks you to choose one (at least 6 characters), and that browser stays
-  unlocked. Five wrong PINs lock the check for 5 minutes, doubling each time.
-  Forgot it? Press **Forgot PIN**, then **Allow** on the iHost (the same dialog as
-  Get Token); the PIN is cleared and the next visitor chooses a new one. It is
-  stored only as a salted hash in `setup_pin.json`.
+- the **setup PIN**: the first time the web page is opened after updating, request
+  approval and press **Allow** in the iHost web console before registering a PIN
+  (at least 6 characters). The approving browser must hold the setup request
+  identifier and its short-lived, one-time grant. Five wrong PINs lock the check
+  for 5 minutes, doubling each time. Forgot it? Press **Forgot PIN**, then
+  **Allow** on the iHost; this starts a separate approval and clears the PIN only
+  after that approval. The PIN is stored only as a salted hash in `setup_pin.json`.
 - an app's **iHost access token** (`Authorization: Bearer <token>`), the one the
   app got when you pressed Allow on the iHost. Butter sends it; the bridge asks
   the gateway whether it is genuine.
